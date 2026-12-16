@@ -1,0 +1,6 @@
+apiVersion: v2
+name: sig-verify-k8s
+description: Demo Helm chart for signed Kubernetes deployments
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
