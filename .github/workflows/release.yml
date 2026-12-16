@@ -2,46 +2,67 @@ name: Package and Sign Helm Chart
 
 on:
   push:
-    tags:
-      - "v*"
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Chart version (without v prefix, e.g. 0.1.0)"
-        required: true
-        default: "0.1.0"
+    branches:
+      - "main"
+    paths-ignore:
+      - "**.md"
 
 permissions:
   contents: read
 
 jobs:
-  lint:
+  validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
-      - name: Lint Helm chart
-        run: helm lint chart
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+
+      - name: Lint and render Helm chart
+        run: |
+          helm lint chart
+          mkdir -p rendered
+          helm template sig-verify-k8s chart > rendered/manifests.yaml
+
+      - name: Scan rendered manifests and policies with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: table
+          exit-code: "1"
+          severity: CRITICAL,HIGH
 
   release:
-    needs: lint
+    needs: validate
     runs-on: ubuntu-latest
-    # Protected environment: requires human approval before OIDC token
-    # or registry push/signing can happen.
     environment: release
     permissions:
-      contents: read
+      contents: write
       packages: write
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
-      - uses: azure/setup-helm@v4
+      - name: Calculate version from Conventional Commits
+        id: ver
+        uses: paulhatch/semantic-version@a8f8f59fd7f0625188492e945240f12d7ad2dca3 # v5.4.0
+        with:
+          major_pattern: "/(^BREAKING CHANGE:|^[a-z]+(\\([^)]+\\))?!:)/"
+          minor_pattern: "/^feat(\\([^)]+\\))?:/"
+          search_commit_body: "true"
 
-      - uses: sigstore/cosign-installer@v3
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        if: steps.ver.outputs.changed == 'true'
+
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        if: steps.ver.outputs.changed == 'true'
 
       - name: Log in to GHCR
+        if: steps.ver.outputs.changed == 'true'
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io \
             --username "${{ github.actor }}" --password-stdin
@@ -50,14 +71,9 @@ jobs:
 
       - name: Package and push Helm chart to GHCR (OCI)
         id: chart
+        if: steps.ver.outputs.changed == 'true'
         run: |
-          RAW_VERSION="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            RAW_VERSION="${{ github.event.inputs.version }}"
-          fi
-          CHART_VERSION="${RAW_VERSION#v}"
-          echo "version=${CHART_VERSION}" >> "$GITHUB_OUTPUT"
-
+          CHART_VERSION="${{ steps.ver.outputs.version }}"
           mkdir -p dist
           helm package chart --version "${CHART_VERSION}" --destination dist
           TGZ="dist/sig-verify-k8s-${CHART_VERSION}.tgz"
@@ -69,13 +85,23 @@ jobs:
           echo "oci_ref=ghcr.io/${GITHUB_REPOSITORY_OWNER}/charts/sig-verify-k8s" >> "$GITHUB_OUTPUT"
 
       - name: Sign Helm OCI artifact with Cosign (keyless OIDC)
+        if: steps.ver.outputs.changed == 'true'
         run: |
           cosign sign --yes \
             "${{ steps.chart.outputs.oci_ref }}@${{ steps.chart.outputs.digest }}"
 
       - name: Attest build provenance (SLSA)
-        uses: actions/attest-build-provenance@v2
+        if: steps.ver.outputs.changed == 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-name: ${{ steps.chart.outputs.oci_ref }}
           subject-digest: ${{ steps.chart.outputs.digest }}
           push-to-registry: true
+
+      - name: Tag commit with new version (using GITHUB_TOKEN, no PAT)
+        if: steps.ver.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag "${{ steps.ver.outputs.version_tag }}"
+          git push origin "${{ steps.ver.outputs.version_tag }}"
