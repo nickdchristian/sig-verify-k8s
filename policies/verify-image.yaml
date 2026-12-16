@@ -1,25 +1,27 @@
-apiVersion: kyverno.io/v1
-kind: ClusterPolicy
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
 metadata:
   name: verify-sig-verify-container
 spec:
-  validationFailureAction: Enforce
-  background: false
-  webhookTimeoutSeconds: 30
-  rules:
-    - name: check-cosign-signature
-      match:
-        any:
-          - resources:
-              kinds:
-                - Pod
-      verifyImages:
-        - imageReferences:
-            - "ghcr.io/nickdchristian/sig-verify-container*"
-          attestors:
-            - entries:
-                - keyless:
-                    subjectRegExp: "^https://github\\.com/nickdchristian/sig-verify-container/\\.github/workflows/release\\.yml@"
-                    issuer: "https://token.actions.githubusercontent.com"
-                    rekor:
-                      url: "https://rekor.sigstore.dev"
+  validationActions:
+    - Deny
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchImageReferences:
+    - glob: "ghcr.io/nickdchristian/sig-verify-container*"
+  attestors:
+    - name: github-actions-release
+      cosign:
+        keyless:
+          issuer: "https://token.actions.githubusercontent.com"
+          subject: "https://github.com/nickdchristian/sig-verify-container/.github/workflows/release.yml@refs/heads/main"
+        rekor:
+          url: "https://rekor.sigstore.dev"
+  validations:
+    - expression: >-
+        images.containers.map(image, verifyImageSignatures(image, [attestors.github-actions-release])).all(e, e > 0)
+      message: "Image must be signed by nickdchristian/sig-verify-container/.github/workflows/release.yml on main."
